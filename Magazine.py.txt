@@ -1,0 +1,652 @@
+import vk_api
+from vk_api.bot_longpoll import VkBotLongPoll, VkBotEventType
+from vk_api.keyboard import VkKeyboard, VkKeyboardColor
+from vk_api.utils import get_random_id
+import sqlite3
+import datetime
+import json
+import os
+
+# ==================== ТОКЕН БОТА ====================
+TOKEN = "vk1.a.uPLdhaqLlxMxx085py_iby03ANaVGZT8GayLoWl5L-P6wukFU1eKJIceehwqhpAkCXILbcG_gMmmlMJ0eil2AJyk_vt4qWHFZ5r2aoytDfgVc8FtIfxQKwuo1wkS93l1RpQdzOOl15kYlPV6z2iZoqh2W8VA9B4oIBkzksm24L2l2PHT9mCNJfvvNLNUuAxQdV6u3_hA2Ud37dYreTSyYg"
+ADMIN_VK_ID = 123456789  # Замените на ID администратора
+
+# ==================== БАЗА ДАННЫХ ====================
+DB_FILE = "shop.db"
+
+def init_db():
+    conn = sqlite3.connect(DB_FILE)
+    cur = conn.cursor()
+    # Пользователи
+    cur.execute('''
+        CREATE TABLE IF NOT EXISTS users (
+            vk_id INTEGER PRIMARY KEY,
+            name TEXT,
+            city TEXT,
+            phone TEXT,
+            balance INTEGER DEFAULT 0,
+            registered INTEGER DEFAULT 0
+        )
+    ''')
+    # Товары (объявления)
+    cur.execute('''
+        CREATE TABLE IF NOT EXISTS items (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            seller_id INTEGER,
+            name TEXT,
+            description TEXT,
+            price INTEGER,
+            photo_attachment TEXT,
+            status TEXT DEFAULT 'active',
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY(seller_id) REFERENCES users(vk_id)
+        )
+    ''')
+    # Заказы
+    cur.execute('''
+        CREATE TABLE IF NOT EXISTS orders (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            buyer_id INTEGER,
+            item_id INTEGER,
+            status TEXT DEFAULT 'pending',
+            delivery_method TEXT,
+            address TEXT,
+            payment_method TEXT,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY(buyer_id) REFERENCES users(vk_id),
+            FOREIGN KEY(item_id) REFERENCES items(id)
+        )
+    ''')
+    # Платежи (для истории)
+    cur.execute('''
+        CREATE TABLE IF NOT EXISTS payments (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            order_id INTEGER,
+            amount INTEGER,
+            method TEXT,
+            status TEXT,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY(order_id) REFERENCES orders(id)
+        )
+    ''')
+    conn.commit()
+    conn.close()
+
+# ==================== КЛАВИАТУРЫ ====================
+def main_keyboard():
+    keyboard = VkKeyboard(one_time=False)
+    keyboard.add_button("🛍 Каталог", color=VkKeyboardColor.PRIMARY)
+    keyboard.add_button("🛒 Корзина", color=VkKeyboardColor.PRIMARY)
+    keyboard.add_line()
+    keyboard.add_button("👤 Профиль", color=VkKeyboardColor.SECONDARY)
+    keyboard.add_button("📦 Мои объявления", color=VkKeyboardColor.SECONDARY)
+    keyboard.add_line()
+    keyboard.add_button("❓ Помощь", color=VkKeyboardColor.NEGATIVE)
+    return keyboard
+
+def profile_keyboard():
+    keyboard = VkKeyboard(one_time=False)
+    keyboard.add_button("📝 Редактировать профиль", color=VkKeyboardColor.PRIMARY)
+    keyboard.add_button("➕ Выложить объявление", color=VkKeyboardColor.POSITIVE)
+    keyboard.add_line()
+    keyboard.add_button("⬅ Назад", color=VkKeyboardColor.NEGATIVE)
+    return keyboard
+
+def edit_profile_keyboard():
+    keyboard = VkKeyboard(one_time=False)
+    keyboard.add_button("Изменить имя")
+    keyboard.add_button("Изменить город")
+    keyboard.add_button("Изменить телефон")
+    keyboard.add_line()
+    keyboard.add_button("⬅ Назад", color=VkKeyboardColor.NEGATIVE)
+    return keyboard
+
+def cart_keyboard():
+    keyboard = VkKeyboard(one_time=False)
+    keyboard.add_button("🛒 Оформить заказ", color=VkKeyboardColor.POSITIVE)
+    keyboard.add_button("🗑 Очистить корзину", color=VkKeyboardColor.NEGATIVE)
+    keyboard.add_line()
+    keyboard.add_button("⬅ Назад", color=VkKeyboardColor.NEGATIVE)
+    return keyboard
+
+def delivery_keyboard():
+    keyboard = VkKeyboard(one_time=False)
+    keyboard.add_button("ПВЗ Яндекс", color=VkKeyboardColor.PRIMARY)
+    keyboard.add_button("СДЭК", color=VkKeyboardColor.PRIMARY)
+    keyboard.add_button("Почта", color=VkKeyboardColor.PRIMARY)
+    keyboard.add_line()
+    keyboard.add_button("⬅ Отмена", color=VkKeyboardColor.NEGATIVE)
+    return keyboard
+
+def payment_keyboard():
+    keyboard = VkKeyboard(one_time=False)
+    keyboard.add_button("💰 Яндекс Чаевые", color=VkKeyboardColor.PRIMARY)
+    keyboard.add_button("💳 Банковская карта", color=VkKeyboardColor.PRIMARY)
+    keyboard.add_line()
+    keyboard.add_button("⬅ Отмена", color=VkKeyboardColor.NEGATIVE)
+    return keyboard
+
+def admin_keyboard():
+    keyboard = VkKeyboard(one_time=False)
+    keyboard.add_button("📋 Список заказов", color=VkKeyboardColor.PRIMARY)
+    keyboard.add_button("✅ Подтвердить получение", color=VkKeyboardColor.POSITIVE)
+    keyboard.add_line()
+    keyboard.add_button("⬅ Назад", color=VkKeyboardColor.NEGATIVE)
+    return keyboard
+
+# ==================== ФУНКЦИИ БД ====================
+def db_get_user(vk_id):
+    conn = sqlite3.connect(DB_FILE)
+    cur = conn.cursor()
+    cur.execute("SELECT * FROM users WHERE vk_id=?", (vk_id,))
+    user = cur.fetchone()
+    conn.close()
+    return user
+
+def db_register_user(vk_id, name, city, phone):
+    conn = sqlite3.connect(DB_FILE)
+    cur = conn.cursor()
+    cur.execute("INSERT OR REPLACE INTO users (vk_id, name, city, phone, registered) VALUES (?, ?, ?, ?, 1)",
+                (vk_id, name, city, phone))
+    conn.commit()
+    conn.close()
+
+def db_update_user(vk_id, field, value):
+    conn = sqlite3.connect(DB_FILE)
+    cur = conn.cursor()
+    cur.execute(f"UPDATE users SET {field}=? WHERE vk_id=?", (value, vk_id))
+    conn.commit()
+    conn.close()
+
+def db_add_item(seller_id, name, description, price, photo_attachment):
+    conn = sqlite3.connect(DB_FILE)
+    cur = conn.cursor()
+    cur.execute("INSERT INTO items (seller_id, name, description, price, photo_attachment) VALUES (?, ?, ?, ?, ?)",
+                (seller_id, name, description, price, photo_attachment))
+    conn.commit()
+    item_id = cur.lastrowid
+    conn.close()
+    return item_id
+
+def db_get_items(active_only=True):
+    conn = sqlite3.connect(DB_FILE)
+    cur = conn.cursor()
+    if active_only:
+        cur.execute("SELECT * FROM items WHERE status='active'")
+    else:
+        cur.execute("SELECT * FROM items")
+    items = cur.fetchall()
+    conn.close()
+    return items
+
+def db_get_item(item_id):
+    conn = sqlite3.connect(DB_FILE)
+    cur = conn.cursor()
+    cur.execute("SELECT * FROM items WHERE id=?", (item_id,))
+    item = cur.fetchone()
+    conn.close()
+    return item
+
+def db_update_item_status(item_id, status):
+    conn = sqlite3.connect(DB_FILE)
+    cur = conn.cursor()
+    cur.execute("UPDATE items SET status=? WHERE id=?", (status, item_id))
+    conn.commit()
+    conn.close()
+
+def db_get_user_items(vk_id):
+    conn = sqlite3.connect(DB_FILE)
+    cur = conn.cursor()
+    cur.execute("SELECT * FROM items WHERE seller_id=?", (vk_id,))
+    items = cur.fetchall()
+    conn.close()
+    return items
+
+def db_add_order(buyer_id, item_id, delivery_method, address, payment_method):
+    conn = sqlite3.connect(DB_FILE)
+    cur = conn.cursor()
+    cur.execute("INSERT INTO orders (buyer_id, item_id, delivery_method, address, payment_method, status) VALUES (?, ?, ?, ?, ?, 'pending')",
+                (buyer_id, item_id, delivery_method, address, payment_method))
+    order_id = cur.lastrowid
+    conn.commit()
+    conn.close()
+    return order_id
+
+def db_get_order(order_id):
+    conn = sqlite3.connect(DB_FILE)
+    cur = conn.cursor()
+    cur.execute("SELECT * FROM orders WHERE id=?", (order_id,))
+    order = cur.fetchone()
+    conn.close()
+    return order
+
+def db_update_order_status(order_id, status):
+    conn = sqlite3.connect(DB_FILE)
+    cur = conn.cursor()
+    cur.execute("UPDATE orders SET status=? WHERE id=?", (status, order_id))
+    conn.commit()
+    conn.close()
+
+def db_get_orders_by_buyer(buyer_id):
+    conn = sqlite3.connect(DB_FILE)
+    cur = conn.cursor()
+    cur.execute("SELECT * FROM orders WHERE buyer_id=?", (buyer_id,))
+    orders = cur.fetchall()
+    conn.close()
+    return orders
+
+def db_get_orders_by_seller(seller_id):
+    conn = sqlite3.connect(DB_FILE)
+    cur = conn.cursor()
+    cur.execute('''
+        SELECT orders.* FROM orders
+        JOIN items ON orders.item_id = items.id
+        WHERE items.seller_id = ?
+    ''', (seller_id,))
+    orders = cur.fetchall()
+    conn.close()
+    return orders
+
+def db_add_payment(order_id, amount, method, status):
+    conn = sqlite3.connect(DB_FILE)
+    cur = conn.cursor()
+    cur.execute("INSERT INTO payments (order_id, amount, method, status) VALUES (?, ?, ?, ?)",
+                (order_id, amount, method, status))
+    conn.commit()
+    conn.close()
+
+def db_update_balance(vk_id, delta):
+    conn = sqlite3.connect(DB_FILE)
+    cur = conn.cursor()
+    cur.execute("UPDATE users SET balance = balance + ? WHERE vk_id=?", (delta, vk_id))
+    conn.commit()
+    conn.close()
+
+def db_get_all_orders():
+    conn = sqlite3.connect(DB_FILE)
+    cur = conn.cursor()
+    cur.execute("SELECT * FROM orders")
+    orders = cur.fetchall()
+    conn.close()
+    return orders
+
+# ==================== ОСНОВНОЙ КЛАСС БОТА ====================
+class VKShopBot:
+    def __init__(self, token):
+        self.vk_session = vk_api.VkApi(token=token)
+        self.longpoll = VkBotLongPoll(self.vk_session, group_id=None)  # group_id можно указать, но необязательно
+        self.vk = self.vk_session.get_api()
+        # Для хранения состояния пользователей: ожидание ввода
+        self.user_states = {}  # vk_id -> {'state': 'waiting_name', ...}
+        self.carts = {}  # vk_id -> [item_id, ...]
+        self.temp_data = {}  # временные данные для создания заказа и объявления
+
+    def send_msg(self, vk_id, text, keyboard=None, attachment=None):
+        params = {
+            "user_id": vk_id,
+            "message": text,
+            "random_id": get_random_id(),
+        }
+        if keyboard:
+            params["keyboard"] = keyboard.get_keyboard()
+        if attachment:
+            params["attachment"] = attachment
+        self.vk.messages.send(**params)
+
+    def send_photo(self, vk_id, text, photo_attachment, keyboard=None):
+        self.send_msg(vk_id, text, keyboard, attachment=photo_attachment)
+
+    def run(self):
+        print("Бот запущен...")
+        for event in self.longpoll.listen():
+            if event.type == VkBotEventType.MESSAGE_NEW and event.object.message:
+                msg = event.object.message
+                from_id = msg['from_id']
+                text = msg.get('text', '').strip()
+                # Обработка вложений (фото при добавлении объявления)
+                attachments = msg.get('attachments', [])
+                self.handle_message(from_id, text, attachments)
+
+    def handle_message(self, vk_id, text, attachments):
+        # Проверка регистрации
+        user = db_get_user(vk_id)
+        if not user or user[5] == 0:  # если не зарегистрирован
+            if self.user_states.get(vk_id, {}).get('state') == 'waiting_reg':
+                self.process_registration(vk_id, text)
+            else:
+                self.send_msg(vk_id, "Добро пожаловать! Давайте зарегистрируемся.\nВведите ваше имя:")
+                self.user_states[vk_id] = {'state': 'waiting_reg_name'}
+            return
+
+        # Обработка состояний (ввод данных)
+        state_data = self.user_states.get(vk_id, {})
+        state = state_data.get('state')
+
+        if state == 'waiting_reg_name':
+            self.user_states[vk_id] = {'state': 'waiting_reg_city', 'name': text}
+            self.send_msg(vk_id, "Введите ваш город:")
+            return
+        elif state == 'waiting_reg_city':
+            self.user_states[vk_id]['city'] = text
+            self.user_states[vk_id]['state'] = 'waiting_reg_phone'
+            self.send_msg(vk_id, "Введите ваш номер телефона:")
+            return
+        elif state == 'waiting_reg_phone':
+            name = state_data['name']
+            city = state_data['city']
+            phone = text
+            db_register_user(vk_id, name, city, phone)
+            del self.user_states[vk_id]
+            self.send_msg(vk_id, "Регистрация завершена!", keyboard=main_keyboard())
+            return
+
+        # Обработка состояний редактирования профиля
+        if state == 'waiting_edit_name':
+            db_update_user(vk_id, 'name', text)
+            del self.user_states[vk_id]
+            self.send_msg(vk_id, "Имя обновлено!", keyboard=profile_keyboard())
+            return
+        elif state == 'waiting_edit_city':
+            db_update_user(vk_id, 'city', text)
+            del self.user_states[vk_id]
+            self.send_msg(vk_id, "Город обновлён!", keyboard=profile_keyboard())
+            return
+        elif state == 'waiting_edit_phone':
+            db_update_user(vk_id, 'phone', text)
+            del self.user_states[vk_id]
+            self.send_msg(vk_id, "Телефон обновлён!", keyboard=profile_keyboard())
+            return
+
+        # Создание объявления
+        if state == 'waiting_item_name':
+            self.temp_data[vk_id] = {'name': text}
+            self.user_states[vk_id]['state'] = 'waiting_item_desc'
+            self.send_msg(vk_id, "Введите описание товара:")
+            return
+        elif state == 'waiting_item_desc':
+            self.temp_data[vk_id]['description'] = text
+            self.user_states[vk_id]['state'] = 'waiting_item_price'
+            self.send_msg(vk_id, "Введите цену товара (в рублях):")
+            return
+        elif state == 'waiting_item_price':
+            try:
+                price = int(text)
+                self.temp_data[vk_id]['price'] = price
+                self.user_states[vk_id]['state'] = 'waiting_item_photo'
+                self.send_msg(vk_id, "Теперь прикрепите фото товара (можно несколько, но возьмём первое).\nОтправьте фото.")
+            except ValueError:
+                self.send_msg(vk_id, "Цена должна быть числом. Попробуйте снова:")
+            return
+        elif state == 'waiting_item_photo':
+            # Ожидаем фото вложения
+            if attachments and attachments[0]['type'] == 'photo':
+                photo = attachments[0]['photo']
+                attachment_str = f"photo{photo['owner_id']}_{photo['id']}"
+                # Сохраняем объявление
+                name = self.temp_data[vk_id]['name']
+                desc = self.temp_data[vk_id]['description']
+                price = self.temp_data[vk_id]['price']
+                item_id = db_add_item(vk_id, name, desc, price, attachment_str)
+                del self.temp_data[vk_id]
+                del self.user_states[vk_id]
+                self.send_msg(vk_id, f"Объявление добавлено! ID товара: {item_id}", keyboard=main_keyboard())
+            else:
+                self.send_msg(vk_id, "Пожалуйста, отправьте фото.")
+            return
+
+        # Оформление заказа - выбор доставки
+        if state == 'waiting_delivery':
+            if text in ["ПВЗ Яндекс", "СДЭК", "Почта"]:
+                self.temp_data[vk_id]['delivery'] = text
+                self.user_states[vk_id]['state'] = 'waiting_address'
+                self.send_msg(vk_id, "Введите адрес доставки (город, улица, дом и т.п.):")
+            else:
+                self.send_msg(vk_id, "Выберите способ доставки из предложенных.", keyboard=delivery_keyboard())
+            return
+        elif state == 'waiting_address':
+            self.temp_data[vk_id]['address'] = text
+            # Переход к оплате
+            self.user_states[vk_id]['state'] = 'waiting_payment'
+            self.send_msg(vk_id, "Выберите способ оплаты:", keyboard=payment_keyboard())
+            return
+        elif state == 'waiting_payment':
+            if text in ["Яндекс Чаевые", "Банковская карта"]:
+                self.temp_data[vk_id]['payment'] = text
+                # Создаём заказ
+                cart = self.carts.get(vk_id, [])
+                if not cart:
+                    self.send_msg(vk_id, "Корзина пуста!")
+                    del self.user_states[vk_id]
+                    return
+                # Для простоты берём первый товар в корзине (можно множественный, но упростим)
+                item_id = cart[0]
+                item = db_get_item(item_id)
+                if not item:
+                    self.send_msg(vk_id, "Товар не найден.")
+                    del self.user_states[vk_id]
+                    return
+                delivery = self.temp_data[vk_id]['delivery']
+                address = self.temp_data[vk_id]['address']
+                payment = self.temp_data[vk_id]['payment']
+                order_id = db_add_order(vk_id, item_id, delivery, address, payment)
+                # Очищаем корзину (только этот товар)
+                self.carts[vk_id] = []
+                del self.temp_data[vk_id]
+                del self.user_states[vk_id]
+
+                # Ссылки на оплату
+                if payment == "Яндекс Чаевые":
+                    link = "https://tips.yandex.ru/guest/payment/9421761"
+                else:
+                    link = "https://www.sberbank.com/sms/pbpn?requisiteNumber=79604438457"
+
+                self.send_msg(vk_id,
+                              f"Заказ #{order_id} создан!\nСумма: {item[3]} руб.\nСпособ оплаты: {payment}\nСсылка для оплаты: {link}\n\nПосле оплаты нажмите кнопку 'Я оплатил' в меню заказа.\n\nВНИМАНИЕ: Оплата проходит через гаранта. Деньги поступят продавцу только после подтверждения получения товара.",
+                              keyboard=main_keyboard())
+                # Уведомляем админа
+                self.send_msg(ADMIN_VK_ID, f"Новый заказ #{order_id} от пользователя {vk_id} на товар {item[2]}")
+            else:
+                self.send_msg(vk_id, "Выберите способ оплаты из предложенных.", keyboard=payment_keyboard())
+            return
+
+        # Обработка обычных команд (кнопок)
+        if text == "⬅ Назад":
+            self.send_msg(vk_id, "Главное меню", keyboard=main_keyboard())
+            return
+
+        if text == "👤 Профиль":
+            self.show_profile(vk_id)
+            return
+        elif text == "📝 Редактировать профиль":
+            self.send_msg(vk_id, "Выберите, что изменить:", keyboard=edit_profile_keyboard())
+            return
+        elif text == "Изменить имя":
+            self.user_states[vk_id] = {'state': 'waiting_edit_name'}
+            self.send_msg(vk_id, "Введите новое имя:")
+            return
+        elif text == "Изменить город":
+            self.user_states[vk_id] = {'state': 'waiting_edit_city'}
+            self.send_msg(vk_id, "Введите новый город:")
+            return
+        elif text == "Изменить телефон":
+            self.user_states[vk_id] = {'state': 'waiting_edit_phone'}
+            self.send_msg(vk_id, "Введите новый телефон:")
+            return
+
+        elif text == "➕ Выложить объявление":
+            self.user_states[vk_id] = {'state': 'waiting_item_name'}
+            self.send_msg(vk_id, "Введите название товара:")
+            return
+
+        elif text == "📦 Мои объявления":
+            self.show_my_items(vk_id)
+            return
+
+        elif text == "🛍 Каталог":
+            self.show_catalog(vk_id)
+            return
+
+        elif text == "🛒 Корзина":
+            self.show_cart(vk_id)
+            return
+
+        elif text == "🗑 Очистить корзину":
+            self.carts[vk_id] = []
+            self.send_msg(vk_id, "Корзина очищена.", keyboard=main_keyboard())
+            return
+
+        elif text == "🛒 Оформить заказ":
+            cart = self.carts.get(vk_id, [])
+            if not cart:
+                self.send_msg(vk_id, "Корзина пуста.")
+                return
+            # Запоминаем товары для заказа
+            self.temp_data[vk_id] = {'items': cart}
+            self.user_states[vk_id] = {'state': 'waiting_delivery'}
+            self.send_msg(vk_id, "Выберите способ доставки:", keyboard=delivery_keyboard())
+            return
+
+        elif text == "❓ Помощь":
+            self.send_msg(vk_id,
+                          "Инструкция:\n"
+                          "1. Зарегистрируйтесь.\n"
+                          "2. Просматривайте каталог и добавляйте товары в корзину.\n"
+                          "3. Оформите заказ, выберите доставку и оплату.\n"
+                          "4. Оплатите по ссылке и подтвердите оплату в боте.\n"
+                          "5. Продавец отправит товар, вы подтверждаете получение.\n"
+                          "6. После этого деньги поступят продавцу.\n\n"
+                          "Внимание! Никогда не переводите деньги напрямую продавцу, используйте гаранта.\n"
+                          "При возникновении проблем обращайтесь к администратору.",
+                          keyboard=main_keyboard())
+            return
+
+        # Команды для администратора (по ID)
+        if vk_id == ADMIN_VK_ID:
+            if text == "📋 Список заказов":
+                orders = db_get_all_orders()
+                if not orders:
+                    self.send_msg(vk_id, "Нет заказов.")
+                else:
+                    msg = "Список заказов:\n"
+                    for o in orders:
+                        msg += f"Заказ #{o[0]}, товар {o[2]}, статус {o[3]}\n"
+                    self.send_msg(vk_id, msg, keyboard=admin_keyboard())
+                return
+            elif text == "✅ Подтвердить получение":
+                # Администратор может вручную подтвердить получение (для гаранта)
+                self.send_msg(vk_id, "Введите ID заказа, который нужно подтвердить:")
+                self.user_states[vk_id] = {'state': 'admin_confirm_receive'}
+                return
+
+        # Обработка состояний админа
+        if state == 'admin_confirm_receive':
+            try:
+                order_id = int(text)
+                order = db_get_order(order_id)
+                if not order:
+                    self.send_msg(vk_id, "Заказ не найден.")
+                    del self.user_states[vk_id]
+                    return
+                if order[3] != 'received':  # статус должен быть 'received' (покупатель подтвердил получение)
+                    self.send_msg(vk_id, "Заказ ещё не подтверждён покупателем как полученный.")
+                else:
+                    # Переводим деньги продавцу
+                    item = db_get_item(order[2])
+                    if item:
+                        seller_id = item[1]
+                        price = item[3]
+                        db_update_balance(seller_id, price)
+                        db_update_order_status(order_id, 'completed')
+                        # Уведомления
+                        self.send_msg(seller_id, f"Заказ #{order_id} завершён. На ваш счёт поступило {price} руб.")
+                        self.send_msg(order[1], f"Заказ #{order_id} завершён. Спасибо за покупку!")
+                        self.send_msg(vk_id, f"Заказ #{order_id} завершён, деньги переведены продавцу.")
+                    else:
+                        self.send_msg(vk_id, "Товар не найден.")
+                del self.user_states[vk_id]
+            except ValueError:
+                self.send_msg(vk_id, "Введите число (ID заказа).")
+            return
+
+        # Обработка покупки товара из каталога
+        if text.startswith("Купить "):
+            try:
+                item_id = int(text.split()[1])
+                item = db_get_item(item_id)
+                if not item:
+                    self.send_msg(vk_id, "Товар не найден.")
+                    return
+                if item[5] != 'active':
+                    self.send_msg(vk_id, "Товар уже продан или неактивен.")
+                    return
+                # Добавляем в корзину
+                if vk_id not in self.carts:
+                    self.carts[vk_id] = []
+                if item_id in self.carts[vk_id]:
+                    self.send_msg(vk_id, "Товар уже в корзине.")
+                else:
+                    self.carts[vk_id].append(item_id)
+                    self.send_msg(vk_id, f"Товар '{item[2]}' добавлен в корзину.")
+            except:
+                self.send_msg(vk_id, "Ошибка добавления в корзину.")
+            return
+
+        # Если пользователь отправил неизвестную команду
+        self.send_msg(vk_id, "Используйте кнопки меню.", keyboard=main_keyboard())
+
+    def show_profile(self, vk_id):
+        user = db_get_user(vk_id)
+        if not user:
+            self.send_msg(vk_id, "Вы не зарегистрированы.")
+            return
+        msg = f"Ваш профиль:\nИмя: {user[1]}\nГород: {user[2]}\nТелефон: {user[3]}\nБаланс: {user[4]} руб."
+        self.send_msg(vk_id, msg, keyboard=profile_keyboard())
+
+    def show_my_items(self, vk_id):
+        items = db_get_user_items(vk_id)
+        if not items:
+            self.send_msg(vk_id, "У вас нет объявлений.", keyboard=main_keyboard())
+            return
+        msg = "Ваши объявления:\n"
+        for it in items:
+            msg += f"ID: {it[0]}, {it[2]}, цена {it[3]}, статус {it[5]}\n"
+        self.send_msg(vk_id, msg, keyboard=main_keyboard())
+
+    def show_catalog(self, vk_id):
+        items = db_get_items(active_only=True)
+        if not items:
+            self.send_msg(vk_id, "Каталог пуст.", keyboard=main_keyboard())
+            return
+        for it in items:
+            text = f"Товар: {it[2]}\nОписание: {it[3]}\nЦена: {it[4]} руб.\nПродавец: {it[1]}"
+            # Если есть фото, отправляем с фото
+            if it[6]:
+                self.send_photo(vk_id, text, it[6])
+            else:
+                self.send_msg(vk_id, text)
+            # Кнопка "Купить"
+            keyboard = VkKeyboard(one_time=True)
+            keyboard.add_button(f"Купить {it[0]}", color=VkKeyboardColor.POSITIVE)
+            keyboard.add_button("Назад", color=VkKeyboardColor.NEGATIVE)
+            self.send_msg(vk_id, "Нажмите 'Купить ID', чтобы добавить в корзину:", keyboard=keyboard)
+
+    def show_cart(self, vk_id):
+        cart = self.carts.get(vk_id, [])
+        if not cart:
+            self.send_msg(vk_id, "Корзина пуста.", keyboard=main_keyboard())
+            return
+        total = 0
+        msg = "Ваша корзина:\n"
+        for idx, item_id in enumerate(cart, 1):
+            item = db_get_item(item_id)
+            if item:
+                msg += f"{idx}. {item[2]} - {item[3]} руб.\n"
+                total += item[3]
+        msg += f"Итого: {total} руб."
+        self.send_msg(vk_id, msg, keyboard=cart_keyboard())
+
+# ==================== ЗАПУСК ====================
+if __name__ == "__main__":
+    init_db()
+    bot = VKShopBot(TOKEN)
+    bot.run()
